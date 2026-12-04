@@ -1,0 +1,4 @@
+/media/*
+  Cache-Control: public, max-age=86400
+/media/manifest.json
+  Cache-Control: no-cache

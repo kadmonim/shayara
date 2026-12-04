@@ -1,0 +1,206 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Shayara host</title>
+    <link rel="stylesheet" href="/style.css" />
+    <style>
+      .track {
+        display: flex;
+        align-items: center;
+        gap: 10px;
+        padding: 10px 0;
+        border-bottom: 1px solid var(--line);
+      }
+      .track:last-child {
+        border-bottom: 0;
+      }
+      .track .name {
+        flex: 1;
+        min-width: 0;
+        overflow-wrap: anywhere;
+      }
+      .track .name small {
+        display: block;
+        color: var(--muted);
+      }
+      .track .length {
+        color: var(--muted);
+        font-variant-numeric: tabular-nums;
+      }
+      .track.current .name {
+        color: var(--accent);
+        font-weight: 600;
+      }
+      #now {
+        font-size: 20px;
+        font-weight: 600;
+        font-variant-numeric: tabular-nums;
+      }
+    </style>
+  </head>
+  <body>
+    <main>
+      <h1>Shayara host</h1>
+      <p class="muted" id="conn">Connecting…</p>
+
+      <div class="panel">
+        <h2>Link for the phones</h2>
+        <p><code id="joinLink"></code></p>
+        <button id="copy">Copy link</button>
+      </div>
+
+      <div class="panel">
+        <h2>Now</h2>
+        <p id="now">–</p>
+        <div class="row">
+          <button class="primary" id="play">Play</button>
+          <button id="pause">Pause</button>
+          <button id="prev">Previous</button>
+          <button id="next">Next</button>
+          <button id="restart">Restart song</button>
+        </div>
+      </div>
+
+      <div class="panel">
+        <h2>Playlist</h2>
+        <div id="tracks"></div>
+        <p class="muted small" style="margin: 12px 0 0">
+          Songs play one after another and the list repeats. The metronome repeats on its own until you pick a song.
+        </p>
+      </div>
+
+      <div class="panel">
+        <h2>Phones connected</h2>
+        <table>
+          <thead>
+            <tr><th>Phone</th><th>Status</th><th>Off by</th><th>Network</th><th>Fine tune</th></tr>
+          </thead>
+          <tbody id="listeners"></tbody>
+        </table>
+      </div>
+    </main>
+
+    <script type="module">
+      import { Clock, connect } from '/sync.js';
+      import { locate, nextIndex, prevIndex } from '/timeline.js';
+
+      const $ = (id) => document.getElementById(id);
+      const key = new URLSearchParams(location.search).get('key') || '';
+      const clock = new Clock();
+      let state = null;
+      let manifest = null;
+      let authorized = false;
+      let shownIndex = -1;
+
+      const joinUrl = location.origin + '/';
+      $('joinLink').textContent = joinUrl;
+      $('copy').addEventListener('click', async () => {
+        await navigator.clipboard.writeText(joinUrl);
+        $('copy').textContent = 'Copied';
+        setTimeout(() => ($('copy').textContent = 'Copy link'), 1500);
+      });
+
+      async function loadManifest() {
+        manifest = await (await fetch('/media/manifest.json', { cache: 'no-cache' })).json();
+        render();
+      }
+
+      const conn = connect({
+        clock,
+        onOpen: () => conn.send({ t: 'host', key }),
+        onClose: () => {
+          authorized = false;
+          render();
+        },
+        onMessage: (msg) => {
+          if (msg.t === 'hostok') authorized = msg.ok;
+          if (msg.t === 'state') {
+            state = msg;
+            if (!manifest || manifest.v !== state.v) loadManifest();
+          }
+          if (msg.t === 'listeners') renderListeners(msg.listeners);
+          render();
+        },
+      });
+      const cmd = (action, extra) => conn.send({ t: 'cmd', action, ...extra });
+      setInterval(() => authorized && conn.send({ t: 'who' }), 2000);
+
+      const time = (seconds) => Math.floor(seconds / 60) + ':' + String(Math.floor(seconds % 60)).padStart(2, '0');
+      const usable = () => manifest && state && manifest.v === state.v;
+      const where = () => locate(state, manifest.tracks, clock.ready ? clock.now() : 0);
+
+      function render() {
+        $('conn').textContent = !conn.connected ? 'Reconnecting…' : authorized ? 'Connected. You control what every phone plays.' : 'This link is missing the host key, so the controls are off.';
+        const on = authorized && usable();
+        $('play').disabled = !on || state.playing;
+        $('pause').disabled = !on || !state.playing;
+        for (const id of ['prev', 'next', 'restart']) $(id).disabled = !on;
+        renderNow(true);
+      }
+
+      function renderTracks(current) {
+        shownIndex = current;
+        $('tracks').replaceChildren(
+          ...manifest.tracks.map((track, index) => {
+            const row = document.createElement('div');
+            row.className = 'track' + (index === current ? ' current' : '');
+            const name = document.createElement('div');
+            name.className = 'name';
+            name.textContent = track.title;
+            if (track.titleHe) {
+              const he = document.createElement('small');
+              he.dir = 'auto';
+              he.textContent = track.titleHe;
+              name.append(he);
+            }
+            const length = document.createElement('span');
+            length.className = 'length';
+            length.textContent = time(track.dur);
+            const pick = document.createElement('button');
+            pick.textContent = 'Play';
+            pick.disabled = !authorized;
+            pick.addEventListener('click', () => {
+              cmd('select', { index });
+              if (!state.playing) cmd('play');
+            });
+            row.append(name, length, pick);
+            return row;
+          }),
+        );
+      }
+
+      function renderNow(force) {
+        if (!usable()) return ($('now').textContent = 'Loading the playlist…');
+        const at = where();
+        const track = manifest.tracks[at.index];
+        const label = !state.playing ? 'Paused at ' + time(at.pos) : at.pos < 0 ? 'Starting…' : time(at.pos) + ' of ' + time(track.dur);
+        $('now').textContent = track.title + ' · ' + label;
+        if (force || at.index !== shownIndex) renderTracks(at.index);
+      }
+      setInterval(() => renderNow(false), 250);
+
+      $('play').addEventListener('click', () => cmd('play'));
+      $('pause').addEventListener('click', () => cmd('pause'));
+      $('restart').addEventListener('click', () => cmd('restart'));
+      $('next').addEventListener('click', () => cmd('select', { index: nextIndex(manifest.tracks, where().index) }));
+      $('prev').addEventListener('click', () => cmd('select', { index: prevIndex(manifest.tracks, where().index) }));
+
+      function renderListeners(listeners) {
+        const ms = (v, sign) => (v === null ? '–' : (sign && v > 0 ? '+' : '') + v + ' ms');
+        $('listeners').replaceChildren(
+          ...listeners.map((l) => {
+            const row = document.createElement('tr');
+            for (const text of [l.id, l.status, ms(l.err, true), ms(l.rtt), ms(l.nudge, true)]) {
+              const cell = document.createElement('td');
+              cell.textContent = text;
+              row.append(cell);
+            }
+            return row;
+          }),
+        );
+      }
+    </script>
+  </body>
+</html>

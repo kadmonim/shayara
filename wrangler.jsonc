@@ -1,0 +1,10 @@
+{
+  "name": "shayara",
+  "main": "src/worker.js",
+  "compatibility_date": "2026-11-01",
+  // Mendy's personal Cloudflare account.
+  "account_id": "98870fa6b9c73ad04cda4efab10f2ff8",
+  "assets": { "directory": "./public", "binding": "ASSETS" },
+  "durable_objects": { "bindings": [{ "name": "PARADE", "class_name": "Parade" }] },
+  "migrations": [{ "tag": "v1", "new_sqlite_classes": ["Parade"] }]
+}

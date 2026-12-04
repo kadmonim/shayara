@@ -1,0 +1,395 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Shayara</title>
+    <link rel="stylesheet" href="/style.css" />
+    <style>
+      #join {
+        display: grid;
+        place-items: center;
+        min-height: 70dvh;
+        text-align: center;
+      }
+      #join button {
+        font-size: 22px;
+        padding: 22px 44px;
+        border-radius: 18px;
+      }
+      #status {
+        font-size: 20px;
+        font-weight: 600;
+      }
+      #error {
+        font-size: 44px;
+        font-weight: 700;
+        font-variant-numeric: tabular-nums;
+      }
+      #nudgeValue {
+        font-size: 20px;
+        font-weight: 600;
+        font-variant-numeric: tabular-nums;
+        min-width: 110px;
+        text-align: center;
+      }
+      .nudge button {
+        flex: 1;
+      }
+    </style>
+  </head>
+  <body>
+    <main>
+      <section id="join">
+        <div>
+          <h1>Shayara</h1>
+          <p class="muted">Everyone hears the same music at the same moment.</p>
+          <p><button class="primary" id="joinButton">Tap to join</button></p>
+          <p class="muted small">Turn your volume up. On an iPhone, switch off silent mode.</p>
+        </div>
+      </section>
+
+      <section id="player" hidden>
+        <h1>Shayara</h1>
+        <div class="panel">
+          <div id="status"><span class="dot" id="dot"></span><span id="statusText">Connecting…</span></div>
+          <p id="track" style="margin: 8px 0 0"></p>
+          <p class="muted" id="trackHe" dir="auto" style="margin: 2px 0 0"></p>
+        </div>
+
+        <div class="panel">
+          <h2>How far off this phone is</h2>
+          <div id="error">–</div>
+          <p class="muted small" style="margin: 4px 0 0">
+            Milliseconds between where this phone is in the song and where it should be. It should stay near 0.
+          </p>
+        </div>
+
+        <div class="panel">
+          <h2>Fine tune</h2>
+          <p class="muted small">
+            If this phone or car sounds later than the others, press Earlier. Bluetooth usually needs 100 to 300 ms.
+          </p>
+          <div class="row nudge">
+            <button id="later">Later</button>
+            <div id="nudgeValue">0 ms</div>
+            <button id="earlier">Earlier</button>
+          </div>
+          <p style="margin: 12px 0 0"><input type="range" id="nudge" min="-500" max="500" step="5" value="0" /></p>
+        </div>
+
+        <div class="panel">
+          <h2>Details</h2>
+          <table>
+            <tr><td class="muted">Network round trip</td><td id="dRtt">–</td></tr>
+            <tr><td class="muted">Output delay the phone reports</td><td id="dLatency">–</td></tr>
+            <tr><td class="muted">Audio ready ahead</td><td id="dAhead">–</td></tr>
+          </table>
+        </div>
+      </section>
+    </main>
+
+    <script type="module">
+      import { Clock, connect } from '/sync.js';
+      import { locate, nextIndex } from '/timeline.js';
+
+      const $ = (id) => document.getElementById(id);
+      const clock = new Clock();
+
+      // Each piece fades in and out over this long, so the join between two pieces is a short crossfade.
+      const FADE = 0.01;
+      // How far ahead pieces are handed to the audio engine, and how far ahead they are downloaded.
+      const SCHEDULE_AHEAD = 12;
+      const DOWNLOAD_AHEAD = 35;
+
+      let ctx = null;
+      let master = null;
+      let conn = null;
+      let state = null;
+      let manifest = null;
+      let manifestLoading = false;
+
+      // Decoded audio, keyed "trackId/pieceNumber". A value of null means it is downloading.
+      const buffers = new Map();
+      // Pieces handed to the audio engine, keyed by track, piece number and the server time they belong at.
+      const pieces = new Map();
+
+      let errorMs = null;
+      let aheadSec = 0;
+      let latencyMs = null;
+      let nudgeMs = 0;
+      try {
+        nudgeMs = Number(localStorage.getItem('shayara.nudge')) || 0;
+      } catch {}
+
+      // ---- Mapping the audio clock onto the shared clock -------------------------------------------
+      // The audio clock advances in steps, so a single reading can be several milliseconds stale.
+      // The smallest gap seen recently is the reading taken right after a step, which is the accurate one.
+      let clockPairs = [];
+      function sampleAudioClock() {
+        if (!ctx || ctx.state !== 'running') return;
+        const p = performance.now();
+        clockPairs.push({ p, gap: p - ctx.currentTime * 1000 });
+        while (clockPairs.length && clockPairs[0].p < p - 3000) clockPairs.shift();
+      }
+      const audioClockGap = () => clockPairs.reduce((min, x) => Math.min(min, x.gap), Infinity);
+
+      function readLatency() {
+        const reported = (ctx.outputLatency || ctx.baseLatency || 0) * 1000;
+        // The browser's estimate wobbles; follow it slowly so the music does not chase the wobble.
+        latencyMs = latencyMs === null ? reported : latencyMs + (reported - latencyMs) * 0.05;
+      }
+
+      // Server time (ms) of the sound leaving the speaker when the audio clock reads `c`, and the reverse.
+      const delayMs = () => audioClockGap() + latencyMs + clock.offset + nudgeMs;
+      const toServer = (c) => c * 1000 + delayMs();
+      const toCtx = (serverMs) => (serverMs - delayMs()) / 1000;
+
+      const ready = () => ctx?.state === 'running' && manifest && state?.v === manifest.v && clock.ready && clockPairs.length > 5;
+      const bufferKey = (piece) => manifest.tracks[piece.index].id + '/' + piece.k;
+
+      // The pieces due from server time `t` onwards, in order, crossing into the next songs as needed.
+      function upcoming(t, horizonSec) {
+        const { tracks, seg } = manifest;
+        const out = [];
+        let { index, pos, trackStart } = locate(state, tracks, t);
+        let k = Math.max(0, Math.floor(pos / seg));
+        while (out.length < 12) {
+          const T = trackStart + k * seg * 1000;
+          if (T > t + horizonSec * 1000) break;
+          out.push({ index, k, T, key: index + ':' + k + ':' + Math.round(T) });
+          if (++k >= tracks[index].count) {
+            trackStart += tracks[index].dur * 1000;
+            index = nextIndex(tracks, index);
+            k = 0;
+          }
+        }
+        return out;
+      }
+
+      // While paused, keep the audio around the paused position ready so play starts on time.
+      function pausedPieces() {
+        const { tracks, seg } = manifest;
+        const index = Math.min(state.index, tracks.length - 1);
+        const k = Math.min(tracks[index].count - 1, Math.floor(state.pausedPos / seg));
+        const list = [{ index, k }];
+        if (k + 1 < tracks[index].count) list.push({ index, k: k + 1 });
+        return list;
+      }
+
+      let downloads = 0;
+      function download(wanted) {
+        const keep = new Set(wanted.map(bufferKey));
+        for (const key of buffers.keys()) if (!keep.has(key) && buffers.get(key)) buffers.delete(key);
+        for (const piece of wanted) {
+          const key = bufferKey(piece);
+          if (buffers.has(key) || downloads >= 2) continue;
+          buffers.set(key, null);
+          downloads++;
+          fetch('/media/' + manifest.tracks[piece.index].id + '/' + String(piece.k).padStart(3, '0') + '.mp3')
+            .then((res) => (res.ok ? res.arrayBuffer() : Promise.reject(new Error(res.status))))
+            .then((data) => ctx.decodeAudioData(data))
+            .then((buffer) => buffers.set(key, buffer))
+            .catch(() => setTimeout(() => buffers.get(key) === null && buffers.delete(key), 1000))
+            .finally(() => downloads--);
+        }
+      }
+
+      function stopPiece(piece) {
+        try {
+          piece.src.stop();
+        } catch {}
+        piece.src.disconnect();
+        piece.gain.disconnect();
+      }
+      function stopAll() {
+        for (const piece of pieces.values()) stopPiece(piece);
+        pieces.clear();
+        errorMs = null;
+      }
+
+      // Hands one piece to the audio engine at the exact audio-clock time it belongs.
+      function schedule(piece, c) {
+        const buffer = buffers.get(bufferKey(piece));
+        if (!buffer) return;
+        const track = manifest.tracks[piece.index];
+        const lead = piece.k === 0 ? 0 : manifest.overlap;
+        const length = Math.min(manifest.seg, track.dur - piece.k * manifest.seg);
+        const tail = piece.k < track.count - 1 ? FADE : 0;
+        const when = toCtx(piece.T);
+        const end = when + length;
+        if (end < c + 0.15) return;
+        // Joining part-way through a piece: start a moment from now, that much further in.
+        const startAt = Math.max(when, c + 0.06);
+        const skip = startAt - when;
+
+        const src = ctx.createBufferSource();
+        const gain = ctx.createGain();
+        src.buffer = buffer;
+        src.connect(gain);
+        gain.connect(master);
+        gain.gain.setValueAtTime(0, startAt);
+        gain.gain.linearRampToValueAtTime(1, startAt + FADE);
+        gain.gain.setValueAtTime(1, end + tail - FADE);
+        gain.gain.linearRampToValueAtTime(0, end + tail);
+        src.start(startAt, lead + skip, length - skip + tail);
+        pieces.set(piece.key, { src, gain, T: piece.T, when, startAt, end: end + tail });
+      }
+
+      // Runs four times a second. Playback speed is never changed: each piece is placed on the audio
+      // clock where the shared clock says it belongs, and any small correction happens at the next join.
+      function tick() {
+        sampleAudioClock();
+        if (!ctx) return;
+        readLatency();
+        if (!ready()) return stopAll();
+        if (!state.playing) {
+          stopAll();
+          return download(pausedPieces());
+        }
+
+        const c = ctx.currentTime;
+        const t = toServer(c);
+        const list = upcoming(t, DOWNLOAD_AHEAD);
+        download(list);
+
+        let error = null;
+        for (const [key, piece] of pieces) {
+          if (piece.end < c) {
+            pieces.delete(key);
+            continue;
+          }
+          const drift = toCtx(piece.T) - piece.when;
+          if (piece.startAt <= c) {
+            if (error === null || Math.abs(drift) > Math.abs(error)) error = drift;
+          } else if (piece.startAt > c + 0.3 && Math.abs(drift) > 0.002) {
+            stopPiece(piece);
+            pieces.delete(key);
+          }
+        }
+        // Too far off to fix quietly at a join (the clock estimate jumped, or audio was interrupted): start over.
+        if (error !== null && Math.abs(error) > 0.04) stopAll();
+        errorMs = error === null || !pieces.size ? null : -error * 1000;
+
+        aheadSec = 0;
+        for (const piece of list) {
+          if (!buffers.get(bufferKey(piece))) break;
+          aheadSec = (piece.T - t) / 1000 + manifest.seg;
+        }
+        for (const piece of list) {
+          if (piece.T > t + SCHEDULE_AHEAD * 1000) break;
+          if (!pieces.has(piece.key)) schedule(piece, c);
+        }
+      }
+
+      async function loadManifest() {
+        if (manifestLoading) return;
+        manifestLoading = true;
+        try {
+          manifest = await (await fetch('/media/manifest.json', { cache: 'no-cache' })).json();
+        } catch {}
+        manifestLoading = false;
+      }
+
+      function onState(next) {
+        state = next;
+        stopAll();
+        if (!manifest || manifest.v !== state.v) loadManifest();
+      }
+
+      function currentTrack() {
+        if (!manifest || !state || state.v !== manifest.v) return null;
+        const serverNow = clock.ready ? clock.now() : 0;
+        return manifest.tracks[locate(state, manifest.tracks, serverNow).index];
+      }
+
+      function status() {
+        if (!conn?.connected) return ['bad', 'Reconnecting…'];
+        if (ctx.state !== 'running') return ['warn', 'Tap the screen to resume sound'];
+        if (!clock.ready) return ['warn', 'Setting the clock…'];
+        if (!manifest || !state || state.v !== manifest.v) return ['warn', 'Loading the playlist…'];
+        if (!state.playing) return ['good', 'Ready. Waiting for the host to press play.'];
+        if (errorMs === null) return aheadSec > 0 ? ['warn', 'Starting…'] : ['warn', 'Downloading the music…'];
+        return Math.abs(errorMs) < 15 ? ['good', 'Playing in sync'] : ['warn', 'Adjusting…'];
+      }
+
+      let lastStat = 0;
+      function render() {
+        const [level, text] = status();
+        const track = currentTrack();
+        $('dot').className = 'dot ' + level;
+        $('statusText').textContent = text;
+        $('track').textContent = track?.title ?? '';
+        $('trackHe').textContent = track?.titleHe ?? '';
+        $('error').textContent = errorMs === null ? '–' : (errorMs > 0.5 ? '+' : '') + errorMs.toFixed(0) + ' ms';
+        $('nudgeValue').textContent = nudgeMs === 0 ? '0 ms' : Math.abs(nudgeMs) + ' ms ' + (nudgeMs > 0 ? 'earlier' : 'later');
+        $('dRtt').textContent = clock.ready ? clock.rtt.toFixed(0) + ' ms' : '–';
+        $('dLatency').textContent = latencyMs === null ? '–' : latencyMs.toFixed(0) + ' ms';
+        $('dAhead').textContent = state?.playing ? aheadSec.toFixed(0) + ' s' : '–';
+        if (performance.now() - lastStat > 2000) {
+          lastStat = performance.now();
+          conn?.send({ t: 'stat', stat: { status: text, rtt: clock.ready ? clock.rtt : null, err: errorMs, nudge: nudgeMs } });
+        }
+      }
+
+      function setNudge(value) {
+        const next = Math.max(-500, Math.min(500, Math.round(value / 5) * 5));
+        if (next !== nudgeMs) stopAll();
+        nudgeMs = next;
+        $('nudge').value = nudgeMs;
+        try {
+          localStorage.setItem('shayara.nudge', nudgeMs);
+        } catch {}
+        render();
+      }
+
+      let wakeLock = null;
+      async function keepAwake() {
+        try {
+          wakeLock = await navigator.wakeLock?.request('screen');
+        } catch {}
+      }
+
+      function resume() {
+        if (!ctx) return;
+        if (ctx.state !== 'running') ctx.resume().catch(() => {});
+        if (!wakeLock || wakeLock.released) keepAwake();
+      }
+
+      $('joinButton').addEventListener('click', () => {
+        // Lets an iPhone play through its silent switch where the browser supports it.
+        try {
+          navigator.audioSession.type = 'playback';
+        } catch {}
+        ctx = new (window.AudioContext || window.webkitAudioContext)({ latencyHint: 'playback' });
+        master = ctx.createGain();
+        master.connect(ctx.destination);
+        ctx.onstatechange = () => {
+          clockPairs = [];
+          stopAll();
+        };
+        ctx.resume();
+        keepAwake();
+
+        $('join').hidden = true;
+        $('player').hidden = false;
+        $('nudge').value = nudgeMs;
+
+        conn = connect({
+          clock,
+          onMessage: (msg) => msg.t === 'state' && onState(msg),
+          onClose: () => stopAll(),
+        });
+        setInterval(sampleAudioClock, 50);
+        setInterval(tick, 250);
+        setInterval(render, 500);
+      });
+
+      $('earlier').addEventListener('click', () => setNudge(nudgeMs + 10));
+      $('later').addEventListener('click', () => setNudge(nudgeMs - 10));
+      $('nudge').addEventListener('change', (e) => setNudge(Number(e.target.value)));
+      document.addEventListener('visibilitychange', () => document.visibilityState === 'visible' && resume());
+      document.addEventListener('pointerdown', resume);
+    </script>
+  </body>
+</html>
